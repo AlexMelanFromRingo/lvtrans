@@ -52,6 +52,16 @@ func RunFrameMD5(ctx context.Context, r xexec.Runner, ffmpegPath string, useHWDe
 
 // Verify compares src and dst by decoding both to framemd5 and checking
 // their frame checksums match exactly.
+//
+// Invariant: both RunFrameMD5 calls must decode to the same pixel format,
+// or the checksums are not comparable and a genuinely lossless transcode
+// would be reported as a mismatch. That is why useHWDecode applies to both
+// calls rather than only the source. It holds today because useHWDecode is
+// only ever true when NVDEC already decoded the source successfully, and
+// the destination is always H.264/HEVC -- so CUDA decode is available for
+// both files and yields the same format. Adding a codec or container that
+// NVDEC cannot decode (or decoding the two files through different paths)
+// would break it.
 func Verify(ctx context.Context, r xexec.Runner, ffmpegPath string, useHWDecode bool, srcPath, dstPath string) (bool, error) {
 	srcSums, err := RunFrameMD5(ctx, r, ffmpegPath, useHWDecode, srcPath)
 	if err != nil {

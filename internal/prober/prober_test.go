@@ -57,6 +57,78 @@ func TestParseProbeJSON(t *testing.T) {
 	}
 }
 
+// TestParseProbeJSON_SkipsAttachedPictureStream covers files that carry
+// embedded cover art: ffprobe reports the still image as codec_type "video"
+// (usually as stream 0), and picking it would compare the real output
+// against a thumbnail and try to NVENC-encode a JPEG.
+func TestParseProbeJSON_SkipsAttachedPictureStream(t *testing.T) {
+	const coverArtProbeJSON = `{
+	    "streams": [
+	        {
+	            "index": 0,
+	            "codec_type": "video",
+	            "codec_name": "mjpeg",
+	            "width": 600,
+	            "height": 600,
+	            "r_frame_rate": "90000/1",
+	            "pix_fmt": "yuvj420p",
+	            "disposition": {"default": 0, "attached_pic": 1}
+	        },
+	        {
+	            "index": 1,
+	            "codec_type": "video",
+	            "codec_name": "h264",
+	            "width": 1920,
+	            "height": 1080,
+	            "r_frame_rate": "24000/1001",
+	            "pix_fmt": "yuv420p",
+	            "disposition": {"default": 1, "attached_pic": 0}
+	        },
+	        {
+	            "index": 2,
+	            "codec_type": "audio",
+	            "codec_name": "aac"
+	        }
+	    ],
+	    "format": {"format_name": "matroska,webm"}
+	}`
+
+	info, err := ParseProbeJSON([]byte(coverArtProbeJSON))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !info.Streams[0].AttachedPic {
+		t.Error("stream 0 should be flagged as an attached picture")
+	}
+	if info.Streams[1].AttachedPic {
+		t.Error("stream 1 (the real video track) should not be flagged as an attached picture")
+	}
+
+	v, ok := info.VideoStream()
+	if !ok {
+		t.Fatal("expected a video stream")
+	}
+	if v.Index != 1 || v.CodecName != "h264" {
+		t.Fatalf("VideoStream() = index %d (%s), want index 1 (h264) -- the cover art must be skipped", v.Index, v.CodecName)
+	}
+	if v.Width != 1920 || v.Height != 1080 {
+		t.Errorf("video dims = %dx%d, want 1920x1080", v.Width, v.Height)
+	}
+}
+
+// TestParseProbeJSON_OnlyAttachedPictureIsNotAVideoStream: a file whose only
+// "video" stream is cover art (e.g. an audio file with album art) has no
+// usable video track at all.
+func TestParseProbeJSON_OnlyAttachedPictureIsNotAVideoStream(t *testing.T) {
+	info, err := ParseProbeJSON([]byte(`{"streams":[{"index":0,"codec_type":"video","codec_name":"png","disposition":{"attached_pic":1}},{"index":1,"codec_type":"audio","codec_name":"flac"}],"format":{"format_name":"flac"}}`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if v, ok := info.VideoStream(); ok {
+		t.Fatalf("expected no usable video stream, got %+v", v)
+	}
+}
+
 func TestParseProbeJSON_NoVideoStream(t *testing.T) {
 	info, err := ParseProbeJSON([]byte(`{"streams":[{"index":0,"codec_type":"audio","codec_name":"aac"}],"format":{"format_name":"wav"}}`))
 	if err != nil {

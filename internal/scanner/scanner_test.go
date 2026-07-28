@@ -47,6 +47,43 @@ func TestScan_FindsVideosRecursivelyAndIgnoresOthers(t *testing.T) {
 	}
 }
 
+// TestScan_AbsPathIsAbsoluteForRelativeRoot pins the AbsPath contract: these
+// paths become ffmpeg arguments, so they must not stay relative just because
+// the caller passed a relative root (e.g. -input .).
+func TestScan_AbsPathIsAbsoluteForRelativeRoot(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.mp4"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(origWD); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	files, err := Scan(".", DefaultExtensions)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("len(files) = %d, want 1: %+v", len(files), files)
+	}
+	if !filepath.IsAbs(files[0].AbsPath) {
+		t.Errorf("AbsPath = %q, want an absolute path", files[0].AbsPath)
+	}
+	if files[0].RelPath != "a.mp4" {
+		t.Errorf("RelPath = %q, want %q", files[0].RelPath, "a.mp4")
+	}
+}
+
 func TestScan_EmptyDirReturnsEmptySlice(t *testing.T) {
 	root := t.TempDir()
 	files, err := Scan(root, DefaultExtensions)
