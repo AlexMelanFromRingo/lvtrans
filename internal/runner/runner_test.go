@@ -122,6 +122,56 @@ func TestRun_FailsAfterUnrecoverableError(t *testing.T) {
 	}
 }
 
+func TestRun_MuxerErrorSurfacesAfterSuccessfulHWAccelFallback(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "out", "a.mp4")
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Err: errFake("hwaccel"), Stderr: "Error: hwaccel initialisation returned error"},
+		{Err: errFake("muxer"), Stderr: "Could not find tag for codec opus in stream"},
+		{Err: nil},
+	}}
+
+	res := Run(context.Background(), fr, "ffmpeg", testJob(dst), filepath.Join(dir, "logs"))
+
+	if !res.Success {
+		t.Fatalf("Success = false, ErrMessage = %q", res.ErrMessage)
+	}
+	if res.UsedHWDecode {
+		t.Error("UsedHWDecode = true, want false (fell back to software decode on attempt 1)")
+	}
+	if filepath.Ext(res.FinalDstPath) != ".mkv" {
+		t.Errorf("FinalDstPath = %q, want .mkv extension", res.FinalDstPath)
+	}
+	if len(fr.Calls) != 3 {
+		t.Fatalf("len(Calls) = %d, want 3", len(fr.Calls))
+	}
+	if !hasFlag(fr.Calls[0].Args, "-hwaccel") {
+		t.Error("attempt 1 should include -hwaccel")
+	}
+	if hasFlag(fr.Calls[1].Args, "-hwaccel") {
+		t.Error("attempt 2 (software decode after hwaccel fallback) should not include -hwaccel")
+	}
+	if hasFlag(fr.Calls[2].Args, "-hwaccel") {
+		t.Error("attempt 3 (final, .mkv retry) should not include -hwaccel")
+	}
+}
+
+func TestRun_PersistentMuxerErrorHitsThreeAttemptCap(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "out", "a.mp4")
+	muxerResp := xexec.FakeResponse{Err: errFake("muxer"), Stderr: "Could not find tag for codec opus in stream"}
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{muxerResp, muxerResp, muxerResp}}
+
+	res := Run(context.Background(), fr, "ffmpeg", testJob(dst), filepath.Join(dir, "logs"))
+
+	if res.Success {
+		t.Fatal("expected failure, got success")
+	}
+	if len(fr.Calls) != 3 {
+		t.Fatalf("len(Calls) = %d, want exactly 3 (loop must stop at the attempt cap, not retry indefinitely)", len(fr.Calls))
+	}
+}
+
 func TestRun_WritesLogFileOnFinalAttempt(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "out", "a.mp4")
