@@ -3,6 +3,7 @@ package verifier
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 
 	"lvtrans/internal/xexec"
@@ -59,6 +60,12 @@ func Verify(ctx context.Context, r xexec.Runner, ffmpegPath string, useHWDecode 
 	dstSums, err := RunFrameMD5(ctx, r, ffmpegPath, useHWDecode, dstPath)
 	if err != nil {
 		return false, err
+	}
+	// Fail closed: if no frame checksums were produced for either file,
+	// refuse to verify as lossless. This guards against corrupt input,
+	// degenerate ffmpeg output, or arg-construction bugs.
+	if len(srcSums) == 0 {
+		return false, fmt.Errorf("no frame checksums produced for %s, refusing to verify", srcPath)
 	}
 	return ChecksumsMatch(srcSums, dstSums), nil
 }

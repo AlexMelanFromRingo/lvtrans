@@ -2,6 +2,8 @@ package verifier
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"testing"
 
 	"lvtrans/internal/xexec"
@@ -69,5 +71,112 @@ func TestVerify_ReturnsFalseWhenChecksumsDiffer(t *testing.T) {
 	}
 	if ok {
 		t.Error("expected Verify to return false for differing checksums")
+	}
+}
+
+// Test 1: RunFrameMD5 argument construction with useHWDecode true and false
+func TestRunFrameMD5_ArgConstruction_WithHWDecode(t *testing.T) {
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Stdout: sampleFrameMD5},
+	}}
+	_, err := RunFrameMD5(context.Background(), fr, "ffmpeg", true, "/in/video.mp4")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Verify exactly one call was made
+	if len(fr.Calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(fr.Calls))
+	}
+
+	call := fr.Calls[0]
+	if call.Name != "ffmpeg" {
+		t.Errorf("expected ffmpeg, got %s", call.Name)
+	}
+
+	// Check that -hwaccel and -hwaccel_output_format are present when useHWDecode=true
+	wantArgs := []string{"-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", "/in/video.mp4", "-f", "framemd5", "-"}
+	if !reflect.DeepEqual(call.Args, wantArgs) {
+		t.Errorf("RunFrameMD5(useHWDecode=true) args =\n%v\nwant\n%v", call.Args, wantArgs)
+	}
+}
+
+func TestRunFrameMD5_ArgConstruction_WithoutHWDecode(t *testing.T) {
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Stdout: sampleFrameMD5},
+	}}
+	_, err := RunFrameMD5(context.Background(), fr, "ffmpeg", false, "/in/video.mp4")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Verify exactly one call was made
+	if len(fr.Calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(fr.Calls))
+	}
+
+	call := fr.Calls[0]
+	if call.Name != "ffmpeg" {
+		t.Errorf("expected ffmpeg, got %s", call.Name)
+	}
+
+	// Check that -hwaccel and -hwaccel_output_format are absent when useHWDecode=false
+	wantArgs := []string{"-i", "/in/video.mp4", "-f", "framemd5", "-"}
+	if !reflect.DeepEqual(call.Args, wantArgs) {
+		t.Errorf("RunFrameMD5(useHWDecode=false) args =\n%v\nwant\n%v", call.Args, wantArgs)
+	}
+}
+
+// Test 2: Failure propagation and short-circuit in Verify
+func TestVerify_FailurePropagation_ShortCircuitsOnSrcError(t *testing.T) {
+	testErr := errors.New("ffmpeg src decode failed")
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Err: testErr},
+		// Note: dst response not needed because src should short-circuit
+		{Stdout: sampleFrameMD5},
+	}}
+
+	ok, err := Verify(context.Background(), fr, "ffmpeg", false, "/in/corrupt.mp4", "/out/a.mp4")
+
+	if ok {
+		t.Error("expected Verify to return false on src error")
+	}
+	if err != testErr {
+		t.Errorf("expected error %v, got %v", testErr, err)
+	}
+
+	// Verify that only the src call was made, not the dst call (short-circuit)
+	if len(fr.Calls) != 1 {
+		t.Errorf("expected 1 call (src only), got %d calls; short-circuit not working", len(fr.Calls))
+	}
+}
+
+// Test 3: Empty checksums case (safety gap fix)
+func TestVerify_FailsClosedOnEmptyChecksums(t *testing.T) {
+	// Both calls return only header/comment lines, no actual checksum data
+	emptyOutput := `#format: frame checksums
+#version: 2
+#hash: MD5
+`
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Stdout: emptyOutput},
+		{Stdout: emptyOutput},
+	}}
+
+	ok, err := Verify(context.Background(), fr, "ffmpeg", false, "/in/empty.mp4", "/out/empty.mp4")
+
+	if ok {
+		t.Error("expected Verify to return false for empty checksums (fail closed)")
+	}
+	if err == nil {
+		t.Error("expected Verify to return non-nil error for empty checksums")
+	}
+	if err != nil && err.Error() != "no frame checksums produced for /in/empty.mp4, refusing to verify" {
+		t.Errorf("unexpected error message: %v", err)
+	}
+
+	// Verify that both calls were attempted (not short-circuited on empty src)
+	if len(fr.Calls) != 2 {
+		t.Errorf("expected 2 calls (src and dst), got %d", len(fr.Calls))
 	}
 }
