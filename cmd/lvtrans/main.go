@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"lvtrans/internal/capability"
@@ -26,15 +28,26 @@ func main() {
 		os.Exit(2)
 	}
 
-	if err := Run(context.Background(), cfg); err != nil {
+	// Ctrl-C cancels ctx, which propagates to the ffmpeg subprocesses through
+	// exec.CommandContext instead of leaving them running behind a dead CLI.
+	// os.Interrupt only: it is the one signal every GOOS supports.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	if err := Run(ctx, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
+// Run executes a full batch with the real system command runner.
 func Run(ctx context.Context, cfg Config) error {
-	r := xexec.SystemRunner{}
+	return run(ctx, xexec.SystemRunner{}, cfg)
+}
 
+// run is Run with the command runner injected, so tests can drive the whole
+// pipeline without real ffmpeg/ffprobe binaries.
+func run(ctx context.Context, r xexec.Runner, cfg Config) error {
 	files, err := scanner.Scan(cfg.InputDir, scanner.DefaultExtensions)
 	if err != nil {
 		return fmt.Errorf("scanning input: %w", err)
@@ -64,28 +77,53 @@ func Run(ctx context.Context, cfg Config) error {
 		return nil
 	}
 
+	// Must exist before the first incremental report save, not just at the
+	// end of the batch.
+	if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
+		return fmt.Errorf("creating output dir: %w", err)
+	}
+
 	logDir := filepath.Join(cfg.OutputDir, "_logs")
+
+	// Each finished job rewrites the report, so an interrupted run (Ctrl-C,
+	// power loss, OOM kill) still resumes from everything completed so far
+	// rather than losing the whole batch. report.Save writes atomically via
+	// rename, so a reader never sees a half-written manifest.
+	var mu sync.Mutex
+	done := make([]report.FileRecord, 0, len(jobs))
+	saveProgress := func(rec report.FileRecord) {
+		mu.Lock()
+		defer mu.Unlock()
+		done = append(done, rec)
+		snapshot := make([]report.FileRecord, len(done))
+		copy(snapshot, done)
+		if err := report.Save(reportPath, &report.Report{GeneratedAt: time.Now(), Files: snapshot}); err != nil {
+			// Best effort: the authoritative save happens after the batch.
+			fmt.Fprintln(os.Stderr, "warning: saving progress report:", err)
+		}
+	}
+
 	tasks := make([]scheduler.Task[report.FileRecord], 0, len(jobs))
 	for _, job := range jobs {
 		job := job
 		tasks = append(tasks, func(ctx context.Context) report.FileRecord {
-			return processJob(ctx, r, cfg, job, prevReport, logDir)
+			rec := processJob(ctx, r, cfg, job, prevReport, logDir)
+			saveProgress(rec)
+			return rec
 		})
 	}
 
 	records := scheduler.RunAll(ctx, cfg.Jobs, tasks)
 
+	// Authoritative final save: same records, but in stable job order.
 	newReport := &report.Report{GeneratedAt: time.Now(), Files: records}
-	if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
-		return fmt.Errorf("creating output dir: %w", err)
-	}
 	if err := report.Save(reportPath, newReport); err != nil {
 		return fmt.Errorf("saving report: %w", err)
 	}
 
 	failed := 0
 	for _, rec := range records {
-		fmt.Printf("%-22s %s\n", rec.Status, rec.RelPath)
+		fmt.Printf("%-22s %-40s src=%d dst=%d hw=%v\n", rec.Status, rec.RelPath, rec.SrcSize, rec.DstSize, rec.UsedHW)
 		if rec.Status == "failed" {
 			failed++
 		}

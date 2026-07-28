@@ -33,8 +33,8 @@ func TestScan_FindsVideosRecursivelyAndIgnoresOthers(t *testing.T) {
 	}
 
 	want := map[string]bool{
-		"a.mp4":                             true,
-		filepath.Join("sub", "b.MKV"):        true,
+		"a.mp4":                               true,
+		filepath.Join("sub", "b.MKV"):         true,
 		filepath.Join("sub", "deep", "c.mov"): true,
 	}
 	for _, f := range files {
