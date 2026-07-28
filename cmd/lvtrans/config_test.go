@@ -74,6 +74,39 @@ func TestParseFlags_InvalidJobs(t *testing.T) {
 	}
 }
 
+// TestParseFlags_OutputInsideInput guards the self-consuming-output bug:
+// with -output under -input, every rerun rescans its own previous output and
+// nests one level deeper forever.
+func TestParseFlags_OutputInsideInput(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		output    string
+		wantError bool
+	}{
+		{name: "output equals input", input: "/media/vids", output: "/media/vids", wantError: true},
+		{name: "output equals input, trailing slash", input: "/media/vids/", output: "/media/vids", wantError: true},
+		{name: "output nested inside input", input: "/media/vids", output: "/media/vids/lossless", wantError: true},
+		{name: "output nested deeper inside input", input: "/media/vids", output: "/media/vids/a/b/c", wantError: true},
+		{name: "output sibling of input", input: "/media/vids", output: "/media/lossless", wantError: false},
+		{name: "output unrelated to input", input: "/media/vids", output: "/tmp/out", wantError: false},
+		{name: "output is parent of input", input: "/media/vids/sub", output: "/media/vids", wantError: false},
+		{name: "output shares a name prefix with input", input: "/media/vids", output: "/media/vids-out", wantError: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseFlags([]string{"-input", tt.input, "-output", tt.output})
+			if tt.wantError && err == nil {
+				t.Fatalf("ParseFlags(-input %s -output %s) = nil error, want rejection", tt.input, tt.output)
+			}
+			if !tt.wantError && err != nil {
+				t.Fatalf("ParseFlags(-input %s -output %s) = %v, want acceptance", tt.input, tt.output, err)
+			}
+		})
+	}
+}
+
 func TestParseFlags_NoVerifyFlipsVerifyToFalse(t *testing.T) {
 	cfg, err := ParseFlags([]string{
 		"-input", "/videos/in",
