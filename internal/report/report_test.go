@@ -66,3 +66,22 @@ func TestShouldSkip(t *testing.T) {
 		t.Error("expected nil report to never skip")
 	}
 }
+
+// TestShouldSkip_SkippedAlreadyDoneIsSkipEligible guards against the
+// resume-skip oscillation regression: a record written with status
+// "skipped-already-done" (the status processJob's skip branch itself
+// writes) must be recognized as skip-eligible on the next run, or a file
+// that is skipped on one run gets fully re-transcoded on the next.
+func TestShouldSkip_SkippedAlreadyDoneIsSkipEligible(t *testing.T) {
+	modTime := time.Date(2026, 7, 28, 12, 0, 0, 0, time.UTC)
+	r := &Report{Files: []FileRecord{
+		{RelPath: "a.mp4", Status: "skipped-already-done", SrcSize: 100, SrcModTime: modTime},
+	}}
+
+	if !r.ShouldSkip("a.mp4", 100, modTime) {
+		t.Error("expected skipped-already-done status (unchanged size/mtime) to be skip-eligible")
+	}
+	if r.ShouldSkip("a.mp4", 999, modTime) {
+		t.Error("expected skipped-already-done with changed size to not be skippable")
+	}
+}

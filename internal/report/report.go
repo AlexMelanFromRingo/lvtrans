@@ -69,12 +69,24 @@ func (r *Report) lookup(relPath string) (FileRecord, bool) {
 
 // ShouldSkip reports whether relPath was already successfully processed in
 // a previous run with the same source size and modification time.
+//
+// "ok", "skipped-original-kept", and "skipped-already-done" are all
+// skip-eligible: they represent a file already in a known-good state from a
+// prior run. "skipped-already-done" must stay in this whitelist (not just
+// "ok"/"skipped-original-kept") or a resumed run that itself only ever skips
+// files will flip-flop between skipping and fully re-transcoding on
+// alternating runs, since each skip writes a fresh "skipped-already-done"
+// record that the next run's ShouldSkip must also recognize. "failed"
+// remains the only non-skippable terminal status.
 func (r *Report) ShouldSkip(relPath string, srcSize int64, srcModTime time.Time) bool {
 	rec, ok := r.lookup(relPath)
 	if !ok {
 		return false
 	}
-	if rec.Status != "ok" && rec.Status != "skipped-original-kept" {
+	switch rec.Status {
+	case "ok", "skipped-original-kept", "skipped-already-done":
+		// skip-eligible
+	default:
 		return false
 	}
 	return rec.SrcSize == srcSize && rec.SrcModTime.Equal(srcModTime)
