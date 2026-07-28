@@ -215,6 +215,125 @@ func TestProcessJob_VerifyEnabledForcesReprocessingOfUnverifiedRecord(t *testing
 	}
 }
 
+// TestProcessJob_KeepOriginalAfterMuxerRetry_WritesToSourceExtension is the
+// regression test for the wrong-file / orphaned-file bug: when a muxer retry
+// moves the output to .mkv and the transcode then turns out larger than the
+// source, the kept original must land at the job's own mirrored .mp4 path
+// with the source's exact bytes -- not be copied into the .mkv path -- and
+// the discarded .mkv must not linger in the output tree.
+func TestProcessJob_KeepOriginalAfterMuxerRetry_WritesToSourceExtension(t *testing.T) {
+	inputDir := t.TempDir()
+	outputDir := t.TempDir()
+	logDir := filepath.Join(t.TempDir(), "_logs") // outside outputDir, so the output listing stays clean
+
+	srcBytes := bytes.Repeat([]byte{0xAB}, 100)
+	srcPath := filepath.Join(inputDir, "clip.mp4")
+	if err := os.WriteFile(srcPath, srcBytes, 0o644); err != nil {
+		t.Fatalf("writing source file: %v", err)
+	}
+
+	dstPath := filepath.Join(outputDir, "clip.mp4")
+	mkvPath := filepath.Join(outputDir, "clip.mkv")
+	// Partial file left behind by the failed .mp4 attempt.
+	if err := os.WriteFile(dstPath, []byte("partial"), 0o644); err != nil {
+		t.Fatalf("writing partial output: %v", err)
+	}
+	// The successful .mkv retry's output, deliberately larger than the source
+	// so decision.Decide picks ActionKeepOriginal.
+	if err := os.WriteFile(mkvPath, bytes.Repeat([]byte{0xCD}, 500), 0o644); err != nil {
+		t.Fatalf("writing mkv output: %v", err)
+	}
+
+	job := softwareJob(srcPath, dstPath)
+	cfg := Config{FFmpegPath: "ffmpeg", FFprobePath: "ffprobe", Codec: "h264", OutputDir: outputDir, Verify: false}
+
+	probeOK := probeJSON(1920, 1080, "30/1")
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Stdout: probeOK}, // probe src
+		{Err: errFake("muxer"), Stderr: "Could not find tag for codec opus in stream"}, // ffmpeg attempt 1 (.mp4)
+		{},                // ffmpeg attempt 2 (.mkv) succeeds
+		{Stdout: probeOK}, // probe dst
+	}}
+
+	rec := processJob(context.Background(), fr, cfg, job, nil, logDir)
+
+	if rec.Status != "skipped-original-kept" {
+		t.Fatalf("Status = %q, want %q (rec=%+v)", rec.Status, "skipped-original-kept", rec)
+	}
+
+	got, err := os.ReadFile(dstPath)
+	if err != nil {
+		t.Fatalf("kept original should live at %s: %v", dstPath, err)
+	}
+	if !bytes.Equal(got, srcBytes) {
+		t.Errorf("kept file at %s has %d bytes, want the source's exact %d bytes", dstPath, len(got), len(srcBytes))
+	}
+	if _, err := os.Stat(mkvPath); !os.IsNotExist(err) {
+		t.Errorf("discarded transcode %s should have been removed (err=%v)", mkvPath, err)
+	}
+
+	entries, err := os.ReadDir(outputDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "clip.mp4" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("output dir contains %v, want exactly [clip.mp4] (no orphaned files)", names)
+	}
+
+	if rec.DstRelPath != "clip.mp4" {
+		t.Errorf("DstRelPath = %q, want %q", rec.DstRelPath, "clip.mp4")
+	}
+	if rec.DstSize != int64(len(srcBytes)) {
+		t.Errorf("DstSize = %d, want %d (the kept original's size)", rec.DstSize, len(srcBytes))
+	}
+}
+
+// TestProcessJob_KeepTranscodedAfterMuxerRetry_RecordsMKVPath confirms the
+// other half: when the transcode IS kept, the report points at the retried
+// .mkv path that actually holds it.
+func TestProcessJob_KeepTranscodedAfterMuxerRetry_RecordsMKVPath(t *testing.T) {
+	inputDir := t.TempDir()
+	outputDir := t.TempDir()
+	logDir := filepath.Join(t.TempDir(), "_logs")
+
+	srcPath := filepath.Join(inputDir, "clip.mp4")
+	if err := os.WriteFile(srcPath, bytes.Repeat([]byte{0xAB}, 500), 0o644); err != nil {
+		t.Fatalf("writing source file: %v", err)
+	}
+	dstPath := filepath.Join(outputDir, "clip.mp4")
+	mkvPath := filepath.Join(outputDir, "clip.mkv")
+	if err := os.WriteFile(mkvPath, bytes.Repeat([]byte{0xCD}, 100), 0o644); err != nil {
+		t.Fatalf("writing mkv output: %v", err)
+	}
+
+	job := softwareJob(srcPath, dstPath)
+	cfg := Config{FFmpegPath: "ffmpeg", FFprobePath: "ffprobe", Codec: "h264", OutputDir: outputDir, Verify: false}
+
+	probeOK := probeJSON(1920, 1080, "30/1")
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Stdout: probeOK},
+		{Err: errFake("muxer"), Stderr: "Could not find tag for codec opus in stream"},
+		{},
+		{Stdout: probeOK},
+	}}
+
+	rec := processJob(context.Background(), fr, cfg, job, nil, logDir)
+
+	if rec.Status != "ok" {
+		t.Fatalf("Status = %q, want %q (rec=%+v)", rec.Status, "ok", rec)
+	}
+	if rec.DstRelPath != "clip.mkv" {
+		t.Errorf("DstRelPath = %q, want %q", rec.DstRelPath, "clip.mkv")
+	}
+	if _, err := os.Stat(mkvPath); err != nil {
+		t.Errorf("transcoded output should remain at %s: %v", mkvPath, err)
+	}
+}
+
 // TestProcessJob_MissingVideoStream_Fails covers a source file whose probe
 // reports no video stream at all: the job must fail cleanly (not panic).
 func TestProcessJob_MissingVideoStream_Fails(t *testing.T) {
@@ -322,3 +441,8 @@ func TestProcessJob_VerificationFailure_Fails(t *testing.T) {
 		t.Fatalf("exec calls = %d, want 5 (probe src, ffmpeg, probe dst, framemd5 src, framemd5 dst)", len(fr.Calls))
 	}
 }
+
+type fakeErr string
+
+func (e fakeErr) Error() string { return string(e) }
+func errFake(msg string) error  { return fakeErr(msg) }

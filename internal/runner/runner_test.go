@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"lvtrans/internal/capability"
@@ -172,7 +173,7 @@ func TestRun_PersistentMuxerErrorHitsThreeAttemptCap(t *testing.T) {
 	}
 }
 
-func TestRun_WritesLogFileOnFinalAttempt(t *testing.T) {
+func TestRun_WritesLogFileWithAttemptStderr(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "out", "a.mp4")
 	logDir := filepath.Join(dir, "logs")
@@ -184,7 +185,119 @@ func TestRun_WritesLogFileOnFinalAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading log: %v", err)
 	}
-	if string(data) != "some ffmpeg output" {
-		t.Errorf("log content = %q", string(data))
+	log := string(data)
+	if !strings.Contains(log, "some ffmpeg output") {
+		t.Errorf("log content = %q, want it to contain the attempt's stderr", log)
+	}
+	if !strings.Contains(log, "=== attempt 1 ") {
+		t.Errorf("log content = %q, want an attempt header", log)
+	}
+}
+
+// TestRun_LogContainsStderrFromAllAttempts guards the fallback-diagnosability
+// regression: when attempt 1 fails on hwaccel and attempt 2 on the muxer,
+// their stderr must survive in the log even though attempt 3 succeeded with
+// empty stderr. Otherwise the log says nothing about why either fallback
+// happened.
+func TestRun_LogContainsStderrFromAllAttempts(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "out", "a.mp4")
+	logDir := filepath.Join(dir, "logs")
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Err: errFake("hwaccel"), Stderr: "Error: hwaccel initialisation returned error"},
+		{Err: errFake("muxer"), Stderr: "Could not find tag for codec opus in stream"},
+		{Err: nil, Stderr: "final attempt fine"},
+	}}
+
+	res := Run(context.Background(), fr, "ffmpeg", testJob(dst), logDir)
+
+	if !res.Success {
+		t.Fatalf("Success = false, ErrMessage = %q", res.ErrMessage)
+	}
+	data, err := os.ReadFile(res.LogPath)
+	if err != nil {
+		t.Fatalf("reading log: %v", err)
+	}
+	log := string(data)
+	for _, want := range []string{
+		"=== attempt 1 (hwDecode=true",
+		"Error: hwaccel initialisation returned error",
+		"=== attempt 2 (hwDecode=false",
+		"Could not find tag for codec opus in stream",
+		"=== attempt 3 (hwDecode=false",
+		"final attempt fine",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("log missing %q; full log:\n%s", want, log)
+		}
+	}
+	if !strings.Contains(log, ".mkv") {
+		t.Errorf("log should name the retried .mkv destination; full log:\n%s", log)
+	}
+}
+
+// TestRun_LogIsWrittenWhenAllAttemptsFail confirms the accumulated log also
+// reaches disk on the all-failed path.
+func TestRun_LogIsWrittenWhenAllAttemptsFail(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "out", "a.mp4")
+	logDir := filepath.Join(dir, "logs")
+	muxerResp := xexec.FakeResponse{Err: errFake("muxer"), Stderr: "Could not find tag for codec opus in stream"}
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{muxerResp, muxerResp, muxerResp}}
+
+	res := Run(context.Background(), fr, "ffmpeg", testJob(dst), logDir)
+
+	if res.Success {
+		t.Fatal("expected failure, got success")
+	}
+	data, err := os.ReadFile(res.LogPath)
+	if err != nil {
+		t.Fatalf("reading log: %v", err)
+	}
+	if got := strings.Count(string(data), "=== attempt "); got != 3 {
+		t.Errorf("log has %d attempt headers, want 3; full log:\n%s", got, string(data))
+	}
+}
+
+// TestRun_MuxerRetryRemovesStaleDestination guards the orphaned-output
+// regression: the failed .mp4 attempt may have left a partial file behind,
+// and the retry writes to .mkv instead, so nothing must linger at the old
+// path.
+func TestRun_MuxerRetryRemovesStaleDestination(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "out", "a.mp4")
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Err: errFake("muxer"), Stderr: "Could not find tag for codec opus in stream"},
+		{Err: nil},
+	}}
+	// Stand in for the partial file ffmpeg leaves behind on a muxer failure:
+	// create it before the run so the first (failing) attempt "produced" it.
+	if err := os.WriteFile(dst, []byte("partial output"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The successful retry writes the real output; FakeRunner doesn't touch
+	// the filesystem, so stand that in too.
+	mkvDst := filepath.Join(dir, "out", "a.mkv")
+	if err := os.WriteFile(mkvDst, []byte("transcoded output"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := Run(context.Background(), fr, "ffmpeg", testJob(dst), filepath.Join(dir, "logs"))
+
+	if !res.Success {
+		t.Fatalf("Success = false, ErrMessage = %q", res.ErrMessage)
+	}
+	if res.FinalDstPath != mkvDst {
+		t.Fatalf("FinalDstPath = %q, want %q", res.FinalDstPath, mkvDst)
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Errorf("stale destination %q still exists after muxer retry (err=%v)", dst, err)
+	}
+	if _, err := os.Stat(mkvDst); err != nil {
+		t.Errorf("retried destination %q should exist: %v", mkvDst, err)
 	}
 }

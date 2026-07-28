@@ -96,6 +96,21 @@ func Run(ctx context.Context, cfg Config) error {
 	return nil
 }
 
+// outputRelPath expresses absPath relative to the output root, for the
+// report's dst_rel_path. It falls back to the absolute path if the two
+// cannot be related (different volumes on Windows, say).
+func outputRelPath(outputDir, absPath string) string {
+	absOut, err := filepath.Abs(outputDir)
+	if err != nil {
+		absOut = outputDir
+	}
+	rel, err := filepath.Rel(absOut, absPath)
+	if err != nil {
+		return absPath
+	}
+	return rel
+}
+
 func processJob(ctx context.Context, r xexec.Runner, cfg Config, job planner.Job, prevReport *report.Report, logDir string) report.FileRecord {
 	failed := func(msg string) report.FileRecord {
 		return report.FileRecord{
@@ -192,8 +207,22 @@ func processJob(ctx context.Context, r xexec.Runner, cfg Config, job planner.Job
 	}
 
 	action := decision.Decide(cfg.AlwaysTranscode, srcStat.Size(), dstStat.Size())
-	if err := decision.Apply(action, job.SrcAbsPath, res.FinalDstPath); err != nil {
+
+	// A kept original belongs at the job's own mirrored destination, i.e.
+	// with the source's container extension. res.FinalDstPath may be a .mkv
+	// path chosen by a muxer retry; copying the original's bytes there would
+	// produce e.g. MP4 bytes in a file named .mkv.
+	finalPath := res.FinalDstPath
+	if action == decision.ActionKeepOriginal {
+		finalPath = job.DstAbsPath
+	}
+	if err := decision.Apply(action, job.SrcAbsPath, finalPath); err != nil {
 		return failed(err.Error())
+	}
+	if action == decision.ActionKeepOriginal && res.FinalDstPath != finalPath {
+		// The transcoded output is discarded; don't leave it behind under
+		// the retried extension.
+		_ = os.Remove(res.FinalDstPath)
 	}
 
 	finalSize := dstStat.Size()
@@ -203,6 +232,7 @@ func processJob(ctx context.Context, r xexec.Runner, cfg Config, job planner.Job
 
 	return report.FileRecord{
 		RelPath:         job.SrcRelPath,
+		DstRelPath:      outputRelPath(cfg.OutputDir, finalPath),
 		Status:          string(action),
 		SrcSize:         srcStat.Size(),
 		DstSize:         finalSize,
