@@ -94,8 +94,9 @@ func TestRunFrameMD5_ArgConstruction_WithHWDecode(t *testing.T) {
 		t.Errorf("expected ffmpeg, got %s", call.Name)
 	}
 
-	// Check that -hwaccel and -hwaccel_output_format are present when useHWDecode=true
-	wantArgs := []string{"-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", "/in/video.mp4", "-f", "framemd5", "-"}
+	// Check that -hwaccel is present but -hwaccel_output_format is NOT present when useHWDecode=true
+	// (framemd5 output needs CPU-resident frames, not GPU surfaces)
+	wantArgs := []string{"-hwaccel", "cuda", "-i", "/in/video.mp4", "-f", "framemd5", "-"}
 	if !reflect.DeepEqual(call.Args, wantArgs) {
 		t.Errorf("RunFrameMD5(useHWDecode=true) args =\n%v\nwant\n%v", call.Args, wantArgs)
 	}

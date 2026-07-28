@@ -39,7 +39,7 @@ func ChecksumsMatch(a, b []string) bool {
 func RunFrameMD5(ctx context.Context, r xexec.Runner, ffmpegPath string, useHWDecode bool, path string) ([]string, error) {
 	var args []string
 	if useHWDecode {
-		args = append(args, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
+		args = append(args, "-hwaccel", "cuda")
 	}
 	args = append(args, "-i", path, "-f", "framemd5", "-")
 
