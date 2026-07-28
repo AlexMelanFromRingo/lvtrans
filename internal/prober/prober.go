@@ -78,7 +78,7 @@ func ParseProbeJSON(data []byte) (MediaInfo, error) {
 
 func Probe(ctx context.Context, r xexec.Runner, ffprobePath, filePath string) (MediaInfo, error) {
 	args := []string{
-		"-v", "quiet",
+		"-v", "error",
 		"-print_format", "json",
 		"-show_format",
 		"-show_streams",

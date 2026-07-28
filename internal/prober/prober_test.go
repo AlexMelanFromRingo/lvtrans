@@ -67,6 +67,17 @@ func TestParseProbeJSON_NoVideoStream(t *testing.T) {
 	}
 }
 
+func TestParseProbeJSON_InvalidJSON(t *testing.T) {
+	info, err := ParseProbeJSON([]byte("not valid json"))
+	if err == nil {
+		t.Fatal("expected error for invalid JSON, got nil")
+	}
+	// Verify that MediaInfo is a safe zero value
+	if info.FormatName != "" || len(info.Streams) != 0 {
+		t.Error("expected zero value MediaInfo, got partially populated struct")
+	}
+}
+
 func TestProbe_InvokesFFprobeAndParses(t *testing.T) {
 	fr := &xexec.FakeRunner{
 		Responses: []xexec.FakeResponse{
