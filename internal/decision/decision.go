@@ -27,7 +27,7 @@ func Decide(alwaysTranscode bool, srcSize, dstSize int64) Action {
 // Apply carries out the decision: for ActionKeepOriginal it replaces
 // dstPath with a byte-for-byte copy of srcPath. For ActionKeepTranscoded
 // it does nothing (dstPath already holds the transcoded result).
-func Apply(action Action, srcPath, dstPath string) error {
+func Apply(action Action, srcPath, dstPath string) (err error) {
 	if action != ActionKeepOriginal {
 		return nil
 	}
@@ -35,13 +35,21 @@ func Apply(action Action, srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	defer src.Close()
+	defer func() {
+		if cerr := src.Close(); err == nil {
+			err = cerr
+		}
+	}()
 
 	dst, err := os.Create(dstPath)
 	if err != nil {
 		return err
 	}
-	defer dst.Close()
+	defer func() {
+		if cerr := dst.Close(); err == nil {
+			err = cerr
+		}
+	}()
 
 	_, err = io.Copy(dst, src)
 	return err
