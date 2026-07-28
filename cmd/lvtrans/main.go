@@ -1,0 +1,202 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"lvtrans/internal/capability"
+	"lvtrans/internal/decision"
+	"lvtrans/internal/planner"
+	"lvtrans/internal/prober"
+	"lvtrans/internal/report"
+	"lvtrans/internal/runner"
+	"lvtrans/internal/scanner"
+	"lvtrans/internal/scheduler"
+	"lvtrans/internal/verifier"
+	"lvtrans/internal/xexec"
+)
+
+func main() {
+	cfg, err := ParseFlags(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(2)
+	}
+
+	if err := Run(context.Background(), cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func Run(ctx context.Context, cfg Config) error {
+	r := xexec.SystemRunner{}
+
+	files, err := scanner.Scan(cfg.InputDir, scanner.DefaultExtensions)
+	if err != nil {
+		return fmt.Errorf("scanning input: %w", err)
+	}
+
+	hw := capability.Detect(ctx, r, cfg.FFmpegPath)
+
+	codec := planner.CodecHEVC
+	if cfg.Codec == "h264" {
+		codec = planner.CodecH264
+	}
+	jobs := planner.BuildJobs(files, cfg.OutputDir, codec, hw)
+
+	reportPath := filepath.Join(cfg.OutputDir, "_report.json")
+	var prevReport *report.Report
+	if !cfg.Force {
+		prevReport, err = report.Load(reportPath)
+		if err != nil {
+			return fmt.Errorf("loading previous report: %w", err)
+		}
+	}
+
+	if cfg.DryRun {
+		for _, j := range jobs {
+			fmt.Printf("PLAN %s -> %s (codec=%s)\n", j.SrcRelPath, j.DstAbsPath, j.VideoCodecName)
+		}
+		return nil
+	}
+
+	logDir := filepath.Join(cfg.OutputDir, "_logs")
+	tasks := make([]scheduler.Task[report.FileRecord], 0, len(jobs))
+	for _, job := range jobs {
+		job := job
+		tasks = append(tasks, func(ctx context.Context) report.FileRecord {
+			return processJob(ctx, r, cfg, job, prevReport, logDir)
+		})
+	}
+
+	records := scheduler.RunAll(ctx, cfg.Jobs, tasks)
+
+	newReport := &report.Report{GeneratedAt: time.Now(), Files: records}
+	if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
+		return fmt.Errorf("creating output dir: %w", err)
+	}
+	if err := report.Save(reportPath, newReport); err != nil {
+		return fmt.Errorf("saving report: %w", err)
+	}
+
+	failed := 0
+	for _, rec := range records {
+		fmt.Printf("%-22s %s\n", rec.Status, rec.RelPath)
+		if rec.Status == "failed" {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d file(s) failed", failed)
+	}
+	return nil
+}
+
+func processJob(ctx context.Context, r xexec.Runner, cfg Config, job planner.Job, prevReport *report.Report, logDir string) report.FileRecord {
+	srcStat, err := os.Stat(job.SrcAbsPath)
+	if err != nil {
+		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: err.Error()}
+	}
+
+	if prevReport.ShouldSkip(job.SrcRelPath, srcStat.Size(), srcStat.ModTime()) {
+		return report.FileRecord{
+			RelPath:    job.SrcRelPath,
+			Status:     "skipped-already-done",
+			SrcSize:    srcStat.Size(),
+			SrcModTime: srcStat.ModTime(),
+			Codec:      string(job.Codec),
+		}
+	}
+
+	start := time.Now()
+
+	srcMedia, err := prober.Probe(ctx, r, cfg.FFprobePath, job.SrcAbsPath)
+	if err != nil {
+		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: fmt.Sprintf("probing source: %v", err)}
+	}
+	srcVideo, ok := srcMedia.VideoStream()
+	if !ok {
+		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: "no video stream found in source"}
+	}
+
+	res := runner.Run(ctx, r, cfg.FFmpegPath, job, logDir)
+	if !res.Success {
+		return report.FileRecord{
+			RelPath:    job.SrcRelPath,
+			Status:     "failed",
+			SrcSize:    srcStat.Size(),
+			SrcModTime: srcStat.ModTime(),
+			Codec:      string(job.Codec),
+			Width:      srcVideo.Width,
+			Height:     srcVideo.Height,
+			FrameRate:  srcVideo.RFrameRate,
+			Error:      res.ErrMessage,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+
+	dstMedia, err := prober.Probe(ctx, r, cfg.FFprobePath, res.FinalDstPath)
+	if err != nil {
+		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: fmt.Sprintf("probing output: %v", err)}
+	}
+	dstVideo, ok := dstMedia.VideoStream()
+	if !ok || dstVideo.Width != srcVideo.Width || dstVideo.Height != srcVideo.Height || dstVideo.RFrameRate != srcVideo.RFrameRate {
+		return report.FileRecord{
+			RelPath: job.SrcRelPath,
+			Status:  "failed",
+			Error:   "resolution or frame rate changed between source and output",
+		}
+	}
+
+	if cfg.Verify {
+		verified, verr := verifier.Verify(ctx, r, cfg.FFmpegPath, res.UsedHWDecode, job.SrcAbsPath, res.FinalDstPath)
+		if verr != nil || !verified {
+			msg := "lossless verification mismatch"
+			if verr != nil {
+				msg = verr.Error()
+			}
+			return report.FileRecord{
+				RelPath:    job.SrcRelPath,
+				Status:     "failed",
+				SrcSize:    srcStat.Size(),
+				SrcModTime: srcStat.ModTime(),
+				Codec:      string(job.Codec),
+				Error:      msg,
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+	}
+
+	dstStat, err := os.Stat(res.FinalDstPath)
+	if err != nil {
+		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: err.Error()}
+	}
+
+	action := decision.Decide(cfg.AlwaysTranscode, srcStat.Size(), dstStat.Size())
+	if err := decision.Apply(action, job.SrcAbsPath, res.FinalDstPath); err != nil {
+		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: err.Error()}
+	}
+
+	finalSize := dstStat.Size()
+	if action == decision.ActionKeepOriginal {
+		finalSize = srcStat.Size()
+	}
+
+	return report.FileRecord{
+		RelPath:    job.SrcRelPath,
+		Status:     string(action),
+		SrcSize:    srcStat.Size(),
+		DstSize:    finalSize,
+		SrcModTime: srcStat.ModTime(),
+		UsedHW:     res.UsedHWDecode,
+		Codec:      string(job.Codec),
+		Width:      srcVideo.Width,
+		Height:     srcVideo.Height,
+		FrameRate:  srcVideo.RFrameRate,
+		DurationMS: time.Since(start).Milliseconds(),
+	}
+}
