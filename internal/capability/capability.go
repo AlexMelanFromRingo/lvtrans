@@ -20,7 +20,7 @@ const (
 func Detect(ctx context.Context, r xexec.Runner, ffmpegPath string) HardwarePath {
 	args := []string{
 		"-hide_banner",
-		"-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1",
+		"-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.1",
 		"-c:v", "hevc_nvenc", "-preset", "lossless", "-rc", "constqp", "-qp", "0",
 		"-f", "null", "-",
 	}
