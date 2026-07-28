@@ -97,88 +97,103 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 func processJob(ctx context.Context, r xexec.Runner, cfg Config, job planner.Job, prevReport *report.Report, logDir string) report.FileRecord {
-	srcStat, err := os.Stat(job.SrcAbsPath)
-	if err != nil {
-		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: err.Error()}
+	failed := func(msg string) report.FileRecord {
+		return report.FileRecord{
+			RelPath:         job.SrcRelPath,
+			Status:          "failed",
+			Codec:           string(job.Codec),
+			AlwaysTranscode: cfg.AlwaysTranscode,
+			Error:           msg,
+		}
 	}
 
-	if prevReport.ShouldSkip(job.SrcRelPath, srcStat.Size(), srcStat.ModTime()) {
-		return report.FileRecord{
-			RelPath:    job.SrcRelPath,
-			Status:     "skipped-already-done",
-			SrcSize:    srcStat.Size(),
-			SrcModTime: srcStat.ModTime(),
-			Codec:      string(job.Codec),
-		}
+	srcStat, err := os.Stat(job.SrcAbsPath)
+	if err != nil {
+		return failed(err.Error())
+	}
+
+	if prevReport.ShouldSkip(job.SrcRelPath, srcStat.Size(), srcStat.ModTime(), cfg.Codec, cfg.AlwaysTranscode, cfg.Verify) {
+		// Carry the prior record forward wholesale (dst path, sizes, hw
+		// path, verified flag, ...) so a skipped file keeps describing the
+		// output that actually exists on disk.
+		prev, _ := prevReport.Lookup(job.SrcRelPath)
+		prev.RelPath = job.SrcRelPath
+		prev.Status = "skipped-already-done"
+		prev.SrcSize = srcStat.Size()
+		prev.SrcModTime = srcStat.ModTime()
+		prev.Codec = string(job.Codec)
+		prev.DurationMS = 0
+		prev.Error = ""
+		return prev
 	}
 
 	start := time.Now()
 
 	srcMedia, err := prober.Probe(ctx, r, cfg.FFprobePath, job.SrcAbsPath)
 	if err != nil {
-		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: fmt.Sprintf("probing source: %v", err)}
+		return failed(fmt.Sprintf("probing source: %v", err))
 	}
 	srcVideo, ok := srcMedia.VideoStream()
 	if !ok {
-		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: "no video stream found in source"}
+		return failed("no video stream found in source")
 	}
 
 	res := runner.Run(ctx, r, cfg.FFmpegPath, job, logDir)
 	if !res.Success {
 		return report.FileRecord{
-			RelPath:    job.SrcRelPath,
-			Status:     "failed",
-			SrcSize:    srcStat.Size(),
-			SrcModTime: srcStat.ModTime(),
-			Codec:      string(job.Codec),
-			Width:      srcVideo.Width,
-			Height:     srcVideo.Height,
-			FrameRate:  srcVideo.RFrameRate,
-			Error:      res.ErrMessage,
-			DurationMS: time.Since(start).Milliseconds(),
+			RelPath:         job.SrcRelPath,
+			Status:          "failed",
+			SrcSize:         srcStat.Size(),
+			SrcModTime:      srcStat.ModTime(),
+			Codec:           string(job.Codec),
+			AlwaysTranscode: cfg.AlwaysTranscode,
+			Width:           srcVideo.Width,
+			Height:          srcVideo.Height,
+			FrameRate:       srcVideo.RFrameRate,
+			Error:           res.ErrMessage,
+			DurationMS:      time.Since(start).Milliseconds(),
 		}
 	}
 
 	dstMedia, err := prober.Probe(ctx, r, cfg.FFprobePath, res.FinalDstPath)
 	if err != nil {
-		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: fmt.Sprintf("probing output: %v", err)}
+		return failed(fmt.Sprintf("probing output: %v", err))
 	}
 	dstVideo, ok := dstMedia.VideoStream()
 	if !ok || dstVideo.Width != srcVideo.Width || dstVideo.Height != srcVideo.Height || dstVideo.RFrameRate != srcVideo.RFrameRate {
-		return report.FileRecord{
-			RelPath: job.SrcRelPath,
-			Status:  "failed",
-			Error:   "resolution or frame rate changed between source and output",
-		}
+		return failed("resolution or frame rate changed between source and output")
 	}
 
+	verified := false
 	if cfg.Verify {
-		verified, verr := verifier.Verify(ctx, r, cfg.FFmpegPath, res.UsedHWDecode, job.SrcAbsPath, res.FinalDstPath)
-		if verr != nil || !verified {
+		ok, verr := verifier.Verify(ctx, r, cfg.FFmpegPath, res.UsedHWDecode, job.SrcAbsPath, res.FinalDstPath)
+		if verr != nil || !ok {
 			msg := "lossless verification mismatch"
 			if verr != nil {
 				msg = verr.Error()
 			}
 			return report.FileRecord{
-				RelPath:    job.SrcRelPath,
-				Status:     "failed",
-				SrcSize:    srcStat.Size(),
-				SrcModTime: srcStat.ModTime(),
-				Codec:      string(job.Codec),
-				Error:      msg,
-				DurationMS: time.Since(start).Milliseconds(),
+				RelPath:         job.SrcRelPath,
+				Status:          "failed",
+				SrcSize:         srcStat.Size(),
+				SrcModTime:      srcStat.ModTime(),
+				Codec:           string(job.Codec),
+				AlwaysTranscode: cfg.AlwaysTranscode,
+				Error:           msg,
+				DurationMS:      time.Since(start).Milliseconds(),
 			}
 		}
+		verified = true
 	}
 
 	dstStat, err := os.Stat(res.FinalDstPath)
 	if err != nil {
-		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: err.Error()}
+		return failed(err.Error())
 	}
 
 	action := decision.Decide(cfg.AlwaysTranscode, srcStat.Size(), dstStat.Size())
 	if err := decision.Apply(action, job.SrcAbsPath, res.FinalDstPath); err != nil {
-		return report.FileRecord{RelPath: job.SrcRelPath, Status: "failed", Error: err.Error()}
+		return failed(err.Error())
 	}
 
 	finalSize := dstStat.Size()
@@ -187,16 +202,18 @@ func processJob(ctx context.Context, r xexec.Runner, cfg Config, job planner.Job
 	}
 
 	return report.FileRecord{
-		RelPath:    job.SrcRelPath,
-		Status:     string(action),
-		SrcSize:    srcStat.Size(),
-		DstSize:    finalSize,
-		SrcModTime: srcStat.ModTime(),
-		UsedHW:     res.UsedHWDecode,
-		Codec:      string(job.Codec),
-		Width:      srcVideo.Width,
-		Height:     srcVideo.Height,
-		FrameRate:  srcVideo.RFrameRate,
-		DurationMS: time.Since(start).Milliseconds(),
+		RelPath:         job.SrcRelPath,
+		Status:          string(action),
+		SrcSize:         srcStat.Size(),
+		DstSize:         finalSize,
+		SrcModTime:      srcStat.ModTime(),
+		UsedHW:          res.UsedHWDecode,
+		Codec:           string(job.Codec),
+		AlwaysTranscode: cfg.AlwaysTranscode,
+		Verified:        verified,
+		Width:           srcVideo.Width,
+		Height:          srcVideo.Height,
+		FrameRate:       srcVideo.RFrameRate,
+		DurationMS:      time.Since(start).Milliseconds(),
 	}
 }

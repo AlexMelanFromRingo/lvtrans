@@ -93,7 +93,7 @@ func TestProcessJob_ResumeChain_SkipsAcrossMultipleRuns(t *testing.T) {
 	}
 
 	job := softwareJob(srcPath, dstPath)
-	cfg := Config{FFmpegPath: "ffmpeg", FFprobePath: "ffprobe", Verify: false}
+	cfg := Config{FFmpegPath: "ffmpeg", FFprobePath: "ffprobe", Codec: "h264", OutputDir: outputDir, Verify: false}
 
 	probeOK := probeJSON(1920, 1080, "30/1")
 	fr := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
@@ -130,6 +130,88 @@ func TestProcessJob_ResumeChain_SkipsAcrossMultipleRuns(t *testing.T) {
 	}
 	if len(fr.Calls) != 3 {
 		t.Fatalf("run3 should make no exec calls (file already known-good); total calls = %d, want 3 -- extra calls mean the file was re-transcoded", len(fr.Calls))
+	}
+
+	// Run 4: same unchanged file, but the run now targets a DIFFERENT codec.
+	// The prior record describes an h264 output, so it must NOT be skipped --
+	// otherwise the old output is silently kept while the new report claims
+	// the new codec.
+	hevcJob := job
+	hevcJob.Codec = planner.CodecHEVC
+	hevcJob.VideoCodecName = "libx265"
+	hevcCfg := cfg
+	hevcCfg.Codec = "hevc"
+
+	fr2 := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Stdout: probeOK}, // probe src
+		{},                // ffmpeg encode succeeds
+		{Stdout: probeOK}, // probe dst
+	}}
+	rec4 := processJob(context.Background(), fr2, hevcCfg, hevcJob, prevReport2, logDir)
+	if rec4.Status != "ok" {
+		t.Fatalf("run4 (codec change) Status = %q, want %q (rec=%+v)", rec4.Status, "ok", rec4)
+	}
+	if len(fr2.Calls) != 3 {
+		t.Fatalf("run4 exec calls = %d, want 3 -- a codec change must force a real re-transcode, not a silent skip", len(fr2.Calls))
+	}
+	if rec4.Codec != "hevc" {
+		t.Errorf("run4 Codec = %q, want %q", rec4.Codec, "hevc")
+	}
+}
+
+// TestProcessJob_VerifyEnabledForcesReprocessingOfUnverifiedRecord covers the
+// other half of the config-sensitivity fix: a record produced by a
+// -no-verify run carries Verified=false, so a later verifying run must
+// reprocess it instead of skipping and inheriting an unverified output.
+func TestProcessJob_VerifyEnabledForcesReprocessingOfUnverifiedRecord(t *testing.T) {
+	inputDir := t.TempDir()
+	outputDir := t.TempDir()
+	logDir := filepath.Join(outputDir, "_logs")
+
+	srcPath := filepath.Join(inputDir, "clip.mp4")
+	dstPath := filepath.Join(outputDir, "clip.mp4")
+	if err := os.WriteFile(srcPath, bytes.Repeat([]byte{0xAB}, 1000), 0o644); err != nil {
+		t.Fatalf("writing source file: %v", err)
+	}
+	if err := os.WriteFile(dstPath, bytes.Repeat([]byte{0xCD}, 10), 0o644); err != nil {
+		t.Fatalf("writing dest file: %v", err)
+	}
+
+	job := softwareJob(srcPath, dstPath)
+	probeOK := probeJSON(1920, 1080, "30/1")
+
+	// Run 1: verification disabled -> record is unverified.
+	noVerifyCfg := Config{FFmpegPath: "ffmpeg", FFprobePath: "ffprobe", Codec: "h264", OutputDir: outputDir, Verify: false}
+	fr1 := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Stdout: probeOK}, {}, {Stdout: probeOK},
+	}}
+	rec1 := processJob(context.Background(), fr1, noVerifyCfg, job, nil, logDir)
+	if rec1.Status != "ok" {
+		t.Fatalf("run1 Status = %q, want ok (rec=%+v)", rec1.Status, rec1)
+	}
+	if rec1.Verified {
+		t.Fatal("run1 record should not be marked Verified when cfg.Verify is false")
+	}
+
+	// Run 2: verification enabled -> must reprocess and verify.
+	verifyCfg := noVerifyCfg
+	verifyCfg.Verify = true
+	fr2 := &xexec.FakeRunner{Responses: []xexec.FakeResponse{
+		{Stdout: probeOK},       // probe src
+		{},                      // ffmpeg encode
+		{Stdout: probeOK},       // probe dst
+		{Stdout: testFrameMD5A}, // framemd5 src
+		{Stdout: testFrameMD5A}, // framemd5 dst (match)
+	}}
+	rec2 := processJob(context.Background(), fr2, verifyCfg, job, &report.Report{Files: []report.FileRecord{rec1}}, logDir)
+	if rec2.Status != "ok" {
+		t.Fatalf("run2 Status = %q, want ok (rec=%+v)", rec2.Status, rec2)
+	}
+	if len(fr2.Calls) != 5 {
+		t.Fatalf("run2 exec calls = %d, want 5 -- an unverified prior record must not be skipped by a verifying run", len(fr2.Calls))
+	}
+	if !rec2.Verified {
+		t.Error("run2 record should be marked Verified after a successful verification")
 	}
 }
 
